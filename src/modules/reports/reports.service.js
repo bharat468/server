@@ -1,6 +1,5 @@
 import { prisma } from '../../config/database.config.js';
 import { getUserScope } from '../../common/utils/scopeHelper.js';
-import { ApiError } from '../../common/errors/apiError.js';
 
 export class ReportsService {
   /**
@@ -55,12 +54,8 @@ export class ReportsService {
   async getMonthlyRentCollections({ month, propertyId }, user) {
     const whereProperty = await this.getScopedPropertyWhere(user);
 
-    if (propertyId) {
-      whereProperty.id = propertyId;
-    }
-
     const wherePayment = {
-      property: whereProperty,
+      property: propertyId ? { AND: [whereProperty, { id: propertyId }] } : whereProperty,
     };
 
     if (month && month.trim()) {
@@ -69,39 +64,57 @@ export class ReportsService {
 
     const payments = await prisma.payment.findMany({
       where: wherePayment,
-      include: {
-        tenant: true,
-        property: true,
+      select: {
+        id: true,
+        month: true,
+        propertyId: true,
+        amount: true,
+        status: true,
+        paidOn: true,
+        createdAt: true,
+        tenant: { select: { name: true, phone: true, email: true } },
+        property: { select: { title: true, city: true, address: true } },
       },
       orderBy: [{ month: 'desc' }, { createdAt: 'desc' }],
     });
 
-    const paidPayments = payments.filter((p) => p.status === 'PAID');
-    const pendingPayments = payments.filter((p) => p.status === 'PENDING');
-    const overduePayments = payments.filter((p) => p.status === 'OVERDUE');
+    const totalsByStatus = new Map([
+      ['PAID', { amount: 0, count: 0 }],
+      ['PENDING', { amount: 0, count: 0 }],
+      ['OVERDUE', { amount: 0, count: 0 }],
+    ]);
 
-    const totalCollected = paidPayments.reduce((acc, p) => acc + Number(p.amount || 0), 0);
-    const totalPending = pendingPayments.reduce((acc, p) => acc + Number(p.amount || 0), 0);
-    const totalOverdue = overduePayments.reduce((acc, p) => acc + Number(p.amount || 0), 0);
+    const items = payments.map((p) => {
+      const amount = Number(p.amount || 0);
+      const totals = totalsByStatus.get(p.status);
+      if (totals) {
+        totals.amount += amount;
+        totals.count += 1;
+      }
+
+      return {
+        id: p.id,
+        receiptNo: `REC-${p.id.slice(-6).toUpperCase()}`,
+        month: p.month,
+        tenantName: p.tenant?.name || 'Tenant',
+        tenantPhone: p.tenant?.phone || 'N/A',
+        tenantEmail: p.tenant?.email || 'N/A',
+        propertyId: p.propertyId,
+        propertyTitle: p.property?.title || 'Unknown Property',
+        propertyCity: p.property?.city || 'N/A',
+        propertyAddress: p.property?.address || 'N/A',
+        amount,
+        status: p.status,
+        paidOn: p.paidOn ? p.paidOn.toISOString() : null,
+        createdAt: p.createdAt.toISOString(),
+      };
+    });
+
+    const { amount: totalCollected, count: paidCount } = totalsByStatus.get('PAID');
+    const { amount: totalPending, count: pendingCount } = totalsByStatus.get('PENDING');
+    const { amount: totalOverdue, count: overdueCount } = totalsByStatus.get('OVERDUE');
     const totalExpected = totalCollected + totalPending + totalOverdue;
     const collectionRate = totalExpected > 0 ? Math.round((totalCollected / totalExpected) * 100) : 0;
-
-    const items = payments.map((p) => ({
-      id: p.id,
-      receiptNo: `REC-${p.id.slice(-6).toUpperCase()}`,
-      month: p.month,
-      tenantName: p.tenant?.name || 'Tenant',
-      tenantPhone: p.tenant?.phone || 'N/A',
-      tenantEmail: p.tenant?.email || 'N/A',
-      propertyId: p.propertyId,
-      propertyTitle: p.property?.title || 'Unknown Property',
-      propertyCity: p.property?.city || 'N/A',
-      propertyAddress: p.property?.address || 'N/A',
-      amount: Number(p.amount || 0),
-      status: p.status,
-      paidOn: p.paidOn ? p.paidOn.toISOString() : null,
-      createdAt: p.createdAt.toISOString(),
-    }));
 
     return {
       summary: {
@@ -113,9 +126,9 @@ export class ReportsService {
         totalExpected,
         collectionRate,
         totalTransactions: payments.length,
-        paidCount: paidPayments.length,
-        pendingCount: pendingPayments.length,
-        overdueCount: overduePayments.length,
+        paidCount,
+        pendingCount,
+        overdueCount,
       },
       items,
     };
@@ -284,10 +297,19 @@ export class ReportsService {
     // 1. Fetch properties
     const properties = await prisma.property.findMany({
       where: whereProperty,
-      include: {
-        units: true,
-        payments: true,
-        maintenanceRequests: true,
+      select: {
+        id: true,
+        title: true,
+        address: true,
+        city: true,
+        status: true,
+        rent: true,
+        units: { select: { status: true } },
+        payments: {
+          where: { status: { in: ['PAID', 'PENDING', 'OVERDUE'] } },
+          select: { status: true, amount: true },
+        },
+        maintenanceRequests: { select: { cost: true, status: true } },
       },
       orderBy: { title: 'asc' },
     });
@@ -297,11 +319,16 @@ export class ReportsService {
     let portfolioExpenses = 0;
 
     const items = properties.map((prop) => {
-      const paidPayments = prop.payments.filter((p) => p.status === 'PAID');
-      const pendingPayments = prop.payments.filter((p) => p.status === 'PENDING' || p.status === 'OVERDUE');
-
-      const collectedIncome = paidPayments.reduce((acc, p) => acc + Number(p.amount || 0), 0);
-      const pendingReceivables = pendingPayments.reduce((acc, p) => acc + Number(p.amount || 0), 0);
+      let collectedIncome = 0;
+      let pendingReceivables = 0;
+      for (const payment of prop.payments) {
+        const amount = Number(payment.amount || 0);
+        if (payment.status === 'PAID') {
+          collectedIncome += amount;
+        } else {
+          pendingReceivables += amount;
+        }
+      }
 
       // Maintenance expenses (cost accrued on all maintenance tickets)
       const maintenanceCost = prop.maintenanceRequests.reduce(
